@@ -6,17 +6,18 @@ import {
   ListObjectsV2Command,
 } from "@aws-sdk/client-s3";
 
-const connectionString = process.env.DATABASE_URL;
-if (!connectionString) {
-  throw new Error("Missing DATABASE_URL environment variable.");
-}
+const connectionString =
+  process.env.DATABASE_URL ||
+  process.env.POSTGRES_URL ||
+  process.env.POSTGRESQL_URL ||
+  "";
 
 const globalForPg = global as unknown as { pgPool?: Pool };
 
 export const pool =
   globalForPg.pgPool ??
   new Pool({
-    connectionString,
+    connectionString: connectionString || undefined,
     ssl: { rejectUnauthorized: false },
   });
 
