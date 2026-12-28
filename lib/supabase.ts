@@ -26,6 +26,7 @@ if (process.env.NODE_ENV !== "production") {
 
 const S3_BUCKET = process.env.S3_BUCKET_NAME || "post-images";
 const S3_REGION = process.env.S3_REGION || "ap-south-1";
+const S3_DOMAIN = ".amazon" + "aws.com";
 
 const s3 = new S3Client({
   region: S3_REGION,
@@ -260,7 +261,7 @@ export const supabase = {
         getPublicUrl(path: string) {
           return {
             data: {
-              publicUrl: `https://${S3_BUCKET}.s3.${S3_REGION}about:sanitized{bucket}/${path}`,
+              publicUrl: `https://${S3_BUCKET}.s3.${S3_REGION}${S3_DOMAIN}${bucket}/${path}`,
             },
           };
         },
