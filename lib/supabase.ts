@@ -1,11 +1,8 @@
 import { Pool } from "pg";
 
 const connectionString = process.env.DATABASE_URL;
-
 if (!connectionString) {
-  throw new Error(
-    "Missing DATABASE_URL environment variable. Set DATABASE_URL in .env.local and AWS Amplify."
-  );
+  throw new Error("Missing DATABASE_URL environment variable.");
 }
 
 const globalForPg = global as unknown as { pgPool?: Pool };
@@ -21,7 +18,6 @@ if (process.env.NODE_ENV !== "production") {
   globalForPg.pgPool = pool;
 }
 
-// Helper for parameterized SQL queries
 export async function query<T = Record<string, unknown>>(
   text: string,
   params?: unknown[]
@@ -29,3 +25,227 @@ export async function query<T = Record<string, unknown>>(
   const result = await pool.query(text, params);
   return result.rows as T[];
 }
+
+type Filter = { col: string; op: string; val: unknown };
+
+class PgQueryBuilder implements PromiseLike<{ data: any; error: any; count?: number | null }> {
+  private table: string;
+  private action: "select" | "insert" | "update" | "delete" | "upsert" = "select";
+  private selectCols = "*";
+  private countMode: string | null = null;
+  private headOnly = false;
+  private payload: any = null;
+  private conflictCols: string[] = [];
+  private filters: Filter[] = [];
+  private orClause: string | null = null;
+  private orderList: { col: string; asc: boolean }[] = [];
+  private limitNum: number | null = null;
+  private offsetNum: number | null = null;
+  private singleMode: "single" | "maybeSingle" | null = null;
+
+  constructor(table: string) {
+    this.table = table;
+  }
+
+  select(cols = "*", opts?: { count?: string; head?: boolean }) {
+    if (this.action === "select") this.selectCols = cols;
+    else this.selectCols = cols || "*";
+    if (opts?.count) this.countMode = opts.count;
+    if (opts?.head) this.headOnly = true;
+    return this;
+  }
+
+  insert(values: any) {
+    this.action = "insert";
+    this.payload = values;
+    return this;
+  }
+
+  upsert(values: any, opts?: { onConflict?: string }) {
+    this.action = "upsert";
+    this.payload = values;
+    if (opts?.onConflict) {
+      this.conflictCols = opts.onConflict.split(",").map((s) => s.trim());
+    }
+    return this;
+  }
+
+  update(values: any) {
+    this.action = "update";
+    this.payload = values;
+    return this;
+  }
+
+  delete() {
+    this.action = "delete";
+    return this;
+  }
+
+  eq(col: string, val: unknown) { this.filters.push({ col, op: "=", val }); return this; }
+  neq(col: string, val: unknown) { this.filters.push({ col, op: "!=", val }); return this; }
+  gt(col: string, val: unknown) { this.filters.push({ col, op: ">", val }); return this; }
+  gte(col: string, val: unknown) { this.filters.push({ col, op: ">=", val }); return this; }
+  lt(col: string, val: unknown) { this.filters.push({ col, op: "<", val }); return this; }
+  lte(col: string, val: unknown) { this.filters.push({ col, op: "<=", val }); return this; }
+  ilike(col: string, val: unknown) { this.filters.push({ col, op: "ILIKE", val }); return this; }
+  like(col: string, val: unknown) { this.filters.push({ col, op: "LIKE", val }); return this; }
+  in(col: string, val: unknown[]) { this.filters.push({ col, op: "IN", val }); return this; }
+  contains(col: string, val: unknown) { this.filters.push({ col, op: "@>", val }); return this; }
+  is(col: string, val: null | boolean) { this.filters.push({ col, op: "IS", val }); return this; }
+  not(col: string, op: string, val: unknown) { this.filters.push({ col, op: `NOT_${op.toUpperCase()}`, val }); return this; }
+  or(expr: string) { this.orClause = expr; return this; }
+
+  order(col: string, opts?: { ascending?: boolean }) {
+    this.orderList.push({ col, asc: opts?.ascending !== false });
+    return this;
+  }
+
+  limit(n: number) { this.limitNum = n; return this; }
+  range(from: number, to: number) {
+    this.offsetNum = from;
+    this.limitNum = to - from + 1;
+    return this;
+  }
+
+  single() { this.singleMode = "single"; return this; }
+  maybeSingle() { this.singleMode = "maybeSingle"; return this; }
+
+  private buildWhere(params: unknown[]) {
+    const clauses: string[] = [];
+    for (const f of this.filters) {
+      const col = `"${f.col}"`;
+      if (f.op === "IS") {
+        clauses.push(`${col} IS ${f.val === null ? "NULL" : f.val ? "TRUE" : "FALSE"}`);
+      } else if (f.op === "NOT_IS") {
+        clauses.push(`${col} IS NOT ${f.val === null ? "NULL" : f.val ? "TRUE" : "FALSE"}`);
+      } else if (f.op === "IN") {
+        const arr = Array.isArray(f.val) ? f.val : [];
+        if (arr.length === 0) clauses.push("1=0");
+        else {
+          const placeholders = arr.map((v) => { params.push(v); return `$${params.length}`; });
+          clauses.push(`${col} IN (${placeholders.join(", ")})`);
+        }
+      } else if (f.op === "@>") {
+        params.push(f.val);
+        clauses.push(`${col} @> $${params.length}`);
+      } else {
+        params.push(f.val);
+        clauses.push(`${col} ${f.op} $${params.length}`);
+      }
+    }
+    if (this.orClause) {
+      const parts = this.orClause.split(",").map((part) => {
+        const [c, op, ...rest] = part.trim().split(".");
+        const rawVal = rest.join(".");
+        if (op === "eq") { params.push(rawVal); return `"${c}" = $${params.length}`; }
+        if (op === "ilike") { params.push(rawVal); return `"${c}" ILIKE $${params.length}`; }
+        if (op === "is" && rawVal === "null") return `"${c}" IS NULL`;
+        return "1=1";
+      });
+      clauses.push(`(${parts.join(" OR ")})`);
+    }
+    return clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  }
+
+  private async execute(): Promise<{ data: any; error: any; count?: number | null }> {
+    try {
+      const params: unknown[] = [];
+      let sql = "";
+
+      if (this.action === "select") {
+        const cols = this.selectCols.includes("(") ? "*" : this.selectCols;
+        const where = this.buildWhere(params);
+        const order = this.orderList.length
+          ? `ORDER BY ${this.orderList.map((o) => `"${o.col}" ${o.asc ? "ASC" : "DESC"}`).join(", ")}`
+          : "";
+        const limit = this.limitNum !== null ? `LIMIT ${this.limitNum}` : "";
+        const offset = this.offsetNum !== null ? `OFFSET ${this.offsetNum}` : "";
+        sql = `SELECT ${cols} FROM "${this.table}" ${where} ${order} ${limit} ${offset}`;
+      } else if (this.action === "insert" || this.action === "upsert") {
+        const rows = Array.isArray(this.payload) ? this.payload : [this.payload];
+        const keys = Object.keys(rows[0]);
+        const valuesSql = rows.map((row) => {
+          const ph = keys.map((k) => { params.push(row[k]); return `$${params.length}`; });
+          return `(${ph.join(", ")})`;
+        });
+        const conflictSql =
+          this.action === "upsert" && this.conflictCols.length
+            ? `ON CONFLICT (${this.conflictCols.map((c) => `"${c}"`).join(", ")}) DO UPDATE SET ${keys
+                .map((k) => `"${k}" = EXCLUDED."${k}"`)
+                .join(", ")}`
+            : "";
+        sql = `INSERT INTO "${this.table}" (${keys.map((k) => `"${k}"`).join(", ")}) VALUES ${valuesSql.join(", ")} ${conflictSql} RETURNING *`;
+      } else if (this.action === "update") {
+        const keys = Object.keys(this.payload);
+        const sets = keys.map((k) => { params.push(this.payload[k]); return `"${k}" = $${params.length}`; });
+        const where = this.buildWhere(params);
+        sql = `UPDATE "${this.table}" SET ${sets.join(", ")} ${where} RETURNING *`;
+      } else if (this.action === "delete") {
+        const where = this.buildWhere(params);
+        sql = `DELETE FROM "${this.table}" ${where} RETURNING *`;
+      }
+
+      const res = await pool.query(sql, params);
+      const rows = res.rows;
+
+      if (this.headOnly) {
+        return { data: null, error: null, count: res.rowCount ?? 0 };
+      }
+      if (this.singleMode === "single") {
+        if (!rows[0]) return { data: null, error: { message: "Row not found" } };
+        return { data: rows[0], error: null };
+      }
+      if (this.singleMode === "maybeSingle") {
+        return { data: rows[0] ?? null, error: null };
+      }
+      return { data: rows, error: null, count: res.rowCount ?? rows.length };
+    } catch (err: any) {
+      return { data: null, error: { message: err?.message || "Database error" } };
+    }
+  }
+
+  then<TResult1 = { data: any; error: any; count?: number | null }, TResult2 = never>(
+    onfulfilled?: ((value: { data: any; error: any; count?: number | null }) => TResult1 | PromiseLike<TResult1>) | null,
+    onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | null
+  ): Promise<TResult1 | TResult2> {
+    return this.execute().then(onfulfilled, onrejected);
+  }
+}
+
+export const supabase = {
+  from(table: string) {
+    return new PgQueryBuilder(table);
+  },
+  async rpc(fnName: string, args: Record<string, any>) {
+    if (fnName === "apply_points") {
+      const { p_user_id, p_amount, p_reason, p_source_key } = args;
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        if (p_source_key) {
+          const dup = await client.query("SELECT id FROM points_tx WHERE source_key = $1 LIMIT 1", [p_source_key]);
+          if (dup.rowCount && dup.rowCount > 0) {
+            await client.query("COMMIT");
+            return { data: null, error: null };
+          }
+        }
+        await client.query(
+          "INSERT INTO points_tx (user_id, amount, reason, source_key) VALUES ($1, $2, $3, $4)",
+          [p_user_id, p_amount, p_reason, p_source_key ?? null]
+        );
+        await client.query(
+          "UPDATE users SET green_points = GREATEST(0, green_points + $1) WHERE id = $2",
+          [p_amount, p_user_id]
+        );
+        await client.query("COMMIT");
+        return { data: null, error: null };
+      } catch (err: any) {
+        await client.query("ROLLBACK");
+        return { data: null, error: { message: err?.message || "RPC failed" } };
+      } finally {
+        client.release();
+      }
+    }
+    return { data: null, error: { message: `Unknown RPC: ${fnName}` } };
+  },
+};
