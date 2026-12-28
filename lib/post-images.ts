@@ -1,8 +1,17 @@
-import { supabase } from "@/lib/supabase";
+import { S3Client, PutObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { randomUUID } from "crypto";
 
-export const POST_IMAGE_BUCKET = "post-images";
+export const POST_IMAGE_BUCKET = process.env.S3_BUCKET_NAME || "post-images";
+const S3_REGION = process.env.S3_REGION || "ap-south-1";
 export const POST_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+
+const s3 = new S3Client({
+  region: S3_REGION,
+  credentials: {
+    accessKeyId: process.env.S3_ACCESS_KEY_ID || "",
+    secretAccessKey: process.env.S3_SECRET_ACCESS_KEY || "",
+  },
+});
 
 const TYPES: Record<string, string> = {
   "image/jpeg": "jpg",
@@ -31,31 +40,46 @@ export async function uploadListingImage(userId: string, kind: ListingImageKind,
   const checked = await validateAndReadImage(file);
   if (!checked) return null;
 
-  const path = `${userId}/${kind}/${randomUUID()}.${checked.ext}`;
-  const { error } = await supabase.storage.from(POST_IMAGE_BUCKET).upload(path, checked.bytes, {
-    contentType: file?.type,
-    upsert: false,
-    cacheControl: "31536000",
-  });
-  if (error) {
+  const key = `post-images/${userId}/${kind}/${randomUUID()}.${checked.ext}`;
+  try {
+    await s3.send(
+      new PutObjectCommand({
+        Bucket: POST_IMAGE_BUCKET,
+        Key: key,
+        Body: checked.bytes,
+        ContentType: file?.type,
+        CacheControl: "public, max-age=31536000",
+      })
+    );
+  } catch (error) {
     console.error("listing image upload failed:", error);
     throw new Error("Could not upload the image. Please try again.");
   }
 
-  const { data } = supabase.storage.from(POST_IMAGE_BUCKET).getPublicUrl(path);
-  return { publicUrl: data.publicUrl, path };
+  const publicUrl = `https://${POST_IMAGE_BUCKET}.s3.${S3_REGION}about:sanitized{key}`;
+  return { publicUrl, path: key };
 }
 
 export function storagePathFromPostImageUrl(url: string | null): string | null {
   if (!url) return null;
-  const marker = `/${POST_IMAGE_BUCKET}/`;
-  const i = url.indexOf(marker);
-  return i === -1 ? null : decodeURIComponent(url.slice(i + marker.length).split("?")[0]);
+  const s3Host = `.s3.${S3_REGION}about:sanitized`;
+  const hostIdx = url.indexOf(s3Host);
+  if (hostIdx !== -1) {
+    return decodeURIComponent(url.slice(hostIdx + s3Host.length).split("?")[0]);
+  }
+  return null;
 }
 
 export async function removeListingImage(url: string | null) {
-  const path = storagePathFromPostImageUrl(url);
-  if (path) await supabase.storage.from(POST_IMAGE_BUCKET).remove([path]);
+  const key = storagePathFromPostImageUrl(url);
+  if (key) {
+    await s3.send(
+      new DeleteObjectCommand({
+        Bucket: POST_IMAGE_BUCKET,
+        Key: key,
+      })
+    ).catch((err) => console.error("S3 delete failed:", err));
+  }
 }
 
 export async function parseListingRequest(req: Request) {
