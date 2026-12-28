@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { cookies } from "next/headers";
-import { supabase } from "./supabase";
+import { pool, query } from "./supabase";
 import { UserRow, toPublicUser } from "./types";
 
 const SESSION_COOKIE = "rc_session";
@@ -20,8 +20,12 @@ export function verifyPassword(password: string, salt: string, hash: string) {
 
 export async function createSession(userId: string) {
   const token = crypto.randomBytes(32).toString("hex");
-  const { error } = await supabase.from("sessions").insert({ token, user_id: userId });
-  if (error) throw new Error(`Could not create session: ${error.message}`);
+  try {
+    await query("INSERT INTO sessions (token, user_id) VALUES ($1, $2)", [token, userId]);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Unknown error";
+    throw new Error(`Could not create session: ${message}`);
+  }
 
   const store = await cookies();
   store.set(SESSION_COOKIE, token, {
@@ -47,34 +51,31 @@ export async function destroySession() {
   const store = await cookies();
   const token = store.get(SESSION_COOKIE)?.value;
   if (token) {
-    await supabase.from("sessions").delete().eq("token", token);
+    await query("DELETE FROM sessions WHERE token = $1", [token]);
   }
   store.delete(SESSION_COOKIE);
 }
 
-/**
- * One joined query instead of two sequential ones (session lookup, then a separate user
- * lookup) — this runs on every authenticated request, so halving its round-trips matters.
- */
 export async function getCurrentUser(): Promise<UserRow | null> {
   const store = await cookies();
   const token = store.get(SESSION_COOKIE)?.value;
   if (!token) return null;
 
-  const { data: session } = await supabase
-    .from("sessions")
-    .select("user:users(*)")
-    .eq("token", token)
-    .maybeSingle();
+  const rows = await query<UserRow>(
+    `SELECT u.*
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.token = $1
+     LIMIT 1`,
+    [token]
+  );
 
-  const user = (session as { user: UserRow | null } | null)?.user;
+  const user = rows[0] ?? null;
   if (!user) return null;
-  // Banned users are treated as logged out everywhere.
   if (user.is_banned) return null;
   return user;
 }
 
-/** Returns the current user only if they are a moderator/admin. */
 export async function getCurrentAdmin(): Promise<UserRow | null> {
   const user = await getCurrentUser();
   return user && user.is_admin ? user : null;
@@ -82,29 +83,60 @@ export async function getCurrentAdmin(): Promise<UserRow | null> {
 
 export { toPublicUser as publicUser };
 
-export async function awardPoints(userId: string, amount: number, reason: string, sourceKey?: string) {
-  const { error } = await supabase.rpc("apply_points", {
-    p_user_id: userId,
-    p_amount: amount,
-    p_reason: reason,
-    p_source_key: sourceKey ?? null,
-  });
-  if (error) throw new Error(`Could not update Green Points: ${error.message}`);
+export async function awardPoints(
+  userId: string,
+  amount: number,
+  reason: string,
+  sourceKey?: string
+) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    if (sourceKey) {
+      const existing = await client.query(
+        "SELECT id FROM points_tx WHERE source_key = $1 LIMIT 1",
+        [sourceKey]
+      );
+      if (existing.rowCount && existing.rowCount > 0) {
+        await client.query("COMMIT");
+        return;
+      }
+    }
+
+    await client.query(
+      "INSERT INTO points_tx (user_id, amount, reason, source_key) VALUES ($1, $2, $3, $4)",
+      [userId, amount, reason, sourceKey ?? null]
+    );
+
+    await client.query(
+      "UPDATE users SET green_points = GREATEST(0, green_points + $1) WHERE id = $2",
+      [amount, userId]
+    );
+
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK");
+    const message = err instanceof Error ? err.message : "Unknown error";
+    throw new Error(`Could not update Green Points: ${message}`);
+  } finally {
+    client.release();
+  }
 }
 
 export async function reverseExchangeReward(
   requestId: string,
   itemType: "food" | "resource",
   ownerId: string,
-  itemTitle: string,
+  itemTitle: string
 ) {
   const earnedKey = `exchange:${requestId}:earned`;
-  const { data: earned } = await supabase
-    .from("points_tx")
-    .select("amount")
-    .eq("source_key", earnedKey)
-    .maybeSingle();
+  const rows = await query<{ amount: number }>(
+    "SELECT amount FROM points_tx WHERE source_key = $1 LIMIT 1",
+    [earnedKey]
+  );
 
+  const earned = rows[0];
   if (!earned || Number(earned.amount) <= 0) return false;
 
   const amount = Number(earned.amount);
@@ -113,7 +145,7 @@ export async function reverseExchangeReward(
     ownerId,
     -amount,
     `${label}: ${itemTitle}`,
-    `exchange:${requestId}:reversal`,
+    `exchange:${requestId}:reversal`
   );
   return true;
 }
