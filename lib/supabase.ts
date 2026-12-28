@@ -1,4 +1,5 @@
 import { Pool } from "pg";
+import { Signer } from "@aws-sdk/rds-signer";
 import {
   S3Client,
   PutObjectCommand,
@@ -6,18 +7,29 @@ import {
   ListObjectsV2Command,
 } from "@aws-sdk/client-s3";
 
-const connectionString =
-  process.env.DATABASE_URL ||
-  process.env.POSTGRES_URL ||
-  process.env.POSTGRESQL_URL ||
-  "";
+const DB_HOST = process.env.AMPLIFY_DATABASE_HOST || "reuse-connect.db.amplify.app";
+const DB_PORT = Number(process.env.AMPLIFY_DATABASE_PORT || "5432");
+const DB_NAME = process.env.AMPLIFY_DATABASE_NAME || "amplify";
+const DB_USER = process.env.AMPLIFY_DATABASE_USER || "amplify_admin";
+const AWS_REGION = process.env.AWS_REGION || process.env.S3_REGION || "ap-south-1";
+
+const signer = new Signer({
+  hostname: DB_HOST,
+  port: DB_PORT,
+  username: DB_USER,
+  region: AWS_REGION,
+});
 
 const globalForPg = global as unknown as { pgPool?: Pool };
 
 export const pool =
   globalForPg.pgPool ??
   new Pool({
-    connectionString: connectionString || undefined,
+    host: DB_HOST,
+    port: DB_PORT,
+    database: DB_NAME,
+    user: DB_USER,
+    password: () => signer.getAuthToken(),
     ssl: { rejectUnauthorized: false },
   });
 
