@@ -1,18 +1,31 @@
-import { createClient } from "@supabase/supabase-js";
+import { Pool } from "pg";
 
-const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const connectionString = process.env.DATABASE_URL;
 
-if (!supabaseUrl || !supabaseServiceKey) {
+if (!connectionString) {
   throw new Error(
-    "Missing Supabase environment variables. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in .env.local (see .env.local.example)."
+    "Missing DATABASE_URL environment variable. Set DATABASE_URL in .env.local and AWS Amplify."
   );
 }
 
-// Server-only client using the service role key. This must never be imported
-// into a "use client" file or exposed to the browser — it bypasses Row Level
-// Security. All access to it goes through our own API routes, which enforce
-// auth via the session cookie themselves.
-export const supabase = createClient(supabaseUrl, supabaseServiceKey, {
-  auth: { persistSession: false },
-});
+const globalForPg = global as unknown as { pgPool?: Pool };
+
+export const pool =
+  globalForPg.pgPool ??
+  new Pool({
+    connectionString,
+    ssl: { rejectUnauthorized: false },
+  });
+
+if (process.env.NODE_ENV !== "production") {
+  globalForPg.pgPool = pool;
+}
+
+// Helper for parameterized SQL queries
+export async function query<T = Record<string, unknown>>(
+  text: string,
+  params?: unknown[]
+): Promise<T[]> {
+  const result = await pool.query(text, params);
+  return result.rows as T[];
+}
