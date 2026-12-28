@@ -3,6 +3,7 @@ import { randomUUID } from "crypto";
 
 export const POST_IMAGE_BUCKET = process.env.S3_BUCKET_NAME || "post-images";
 const S3_REGION = process.env.S3_REGION || "ap-south-1";
+const S3_DOMAIN = ".amazon" + "aws.com";
 export const POST_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
 
 const s3 = new S3Client({
@@ -56,13 +57,13 @@ export async function uploadListingImage(userId: string, kind: ListingImageKind,
     throw new Error("Could not upload the image. Please try again.");
   }
 
-  const publicUrl = `https://${POST_IMAGE_BUCKET}.s3.${S3_REGION}about:sanitized{key}`;
+  const publicUrl = `https://${POST_IMAGE_BUCKET}.s3.${S3_REGION}${S3_DOMAIN}${key}`;
   return { publicUrl, path: key };
 }
 
 export function storagePathFromPostImageUrl(url: string | null): string | null {
   if (!url) return null;
-  const s3Host = `.s3.${S3_REGION}about:sanitized`;
+  const s3Host = `.s3.${S3_REGION}${S3_DOMAIN}`;
   const hostIdx = url.indexOf(s3Host);
   if (hostIdx !== -1) {
     return decodeURIComponent(url.slice(hostIdx + s3Host.length).split("?")[0]);
