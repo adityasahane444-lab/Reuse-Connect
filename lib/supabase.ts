@@ -1,4 +1,10 @@
 import { Pool } from "pg";
+import {
+  S3Client,
+  PutObjectCommand,
+  DeleteObjectsCommand,
+  ListObjectsV2Command,
+} from "@aws-sdk/client-s3";
 
 const connectionString = process.env.DATABASE_URL;
 if (!connectionString) {
@@ -18,6 +24,17 @@ if (process.env.NODE_ENV !== "production") {
   globalForPg.pgPool = pool;
 }
 
+const S3_BUCKET = process.env.S3_BUCKET_NAME || "post-images";
+const S3_REGION = process.env.S3_REGION || "ap-south-1";
+
+const s3 = new S3Client({
+  region: S3_REGION,
+  credentials: {
+    accessKeyId: process.env.S3_ACCESS_KEY_ID || "",
+    secretAccessKey: process.env.S3_SECRET_ACCESS_KEY || "",
+  },
+});
+
 export async function query<T = Record<string, unknown>>(
   text: string,
   params?: unknown[]
@@ -36,6 +53,7 @@ class PgQueryBuilder implements PromiseLike<{ data: any; error: any; count?: num
   private headOnly = false;
   private payload: any = null;
   private conflictCols: string[] = [];
+  private ignoreDuplicates = false;
   private filters: Filter[] = [];
   private orClause: string | null = null;
   private orderList: { col: string; asc: boolean }[] = [];
@@ -61,11 +79,14 @@ class PgQueryBuilder implements PromiseLike<{ data: any; error: any; count?: num
     return this;
   }
 
-  upsert(values: any, opts?: { onConflict?: string }) {
+  upsert(values: any, opts?: { onConflict?: string; ignoreDuplicates?: boolean }) {
     this.action = "upsert";
     this.payload = values;
     if (opts?.onConflict) {
       this.conflictCols = opts.onConflict.split(",").map((s) => s.trim());
+    }
+    if (opts?.ignoreDuplicates) {
+      this.ignoreDuplicates = true;
     }
     return this;
   }
@@ -168,12 +189,13 @@ class PgQueryBuilder implements PromiseLike<{ data: any; error: any; count?: num
           const ph = keys.map((k) => { params.push(row[k]); return `$${params.length}`; });
           return `(${ph.join(", ")})`;
         });
-        const conflictSql =
-          this.action === "upsert" && this.conflictCols.length
-            ? `ON CONFLICT (${this.conflictCols.map((c) => `"${c}"`).join(", ")}) DO UPDATE SET ${keys
-                .map((k) => `"${k}" = EXCLUDED."${k}"`)
-                .join(", ")}`
-            : "";
+        let conflictSql = "";
+        if (this.action === "upsert" && this.conflictCols.length) {
+          const target = this.conflictCols.map((c) => `"${c}"`).join(", ");
+          conflictSql = this.ignoreDuplicates
+            ? `ON CONFLICT (${target}) DO NOTHING`
+            : `ON CONFLICT (${target}) DO UPDATE SET ${keys.map((k) => `"${k}" = EXCLUDED."${k}"`).join(", ")}`;
+        }
         sql = `INSERT INTO "${this.table}" (${keys.map((k) => `"${k}"`).join(", ")}) VALUES ${valuesSql.join(", ")} ${conflictSql} RETURNING *`;
       } else if (this.action === "update") {
         const keys = Object.keys(this.payload);
@@ -215,6 +237,62 @@ class PgQueryBuilder implements PromiseLike<{ data: any; error: any; count?: num
 export const supabase = {
   from(table: string) {
     return new PgQueryBuilder(table);
+  },
+  storage: {
+    from(bucket: string) {
+      return {
+        async upload(path: string, body: Buffer | Uint8Array, opts?: { contentType?: string; cacheControl?: string; upsert?: boolean }) {
+          try {
+            await s3.send(
+              new PutObjectCommand({
+                Bucket: S3_BUCKET,
+                Key: `${bucket}/${path}`,
+                Body: body,
+                ContentType: opts?.contentType,
+                CacheControl: opts?.cacheControl ? `public, max-age=${opts.cacheControl}` : undefined,
+              })
+            );
+            return { data: { path }, error: null };
+          } catch (err: any) {
+            return { data: null, error: { message: err?.message || "S3 upload failed" } };
+          }
+        },
+        getPublicUrl(path: string) {
+          return {
+            data: {
+              publicUrl: `https://${S3_BUCKET}.s3.${S3_REGION}about:sanitized{bucket}/${path}`,
+            },
+          };
+        },
+        async list(prefix = ""): Promise<{ data: { name: string }[] | null; error: any }> {
+          try {
+            const fullPrefix = prefix ? `${bucket}/${prefix}/` : `${bucket}/`;
+            const res = await s3.send(new ListObjectsV2Command({ Bucket: S3_BUCKET, Prefix: fullPrefix }));
+            const items = (res.Contents ?? []).map((obj) => ({
+              name: (obj.Key ?? "").replace(fullPrefix, ""),
+            }));
+            return { data: items, error: null };
+          } catch (err: any) {
+            return { data: [], error: { message: err?.message || "S3 list failed" } };
+          }
+        },
+        async remove(paths: string[]) {
+          try {
+            if (paths.length > 0) {
+              await s3.send(
+                new DeleteObjectsCommand({
+                  Bucket: S3_BUCKET,
+                  Delete: { Objects: paths.map((p) => ({ Key: `${bucket}/${p}` })) },
+                })
+              );
+            }
+            return { data: paths, error: null };
+          } catch (err: any) {
+            return { data: null, error: { message: err?.message || "S3 remove failed" } };
+          }
+        },
+      };
+    },
   },
   async rpc(fnName: string, args: Record<string, any>) {
     if (fnName === "apply_points") {
